@@ -21,14 +21,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 import numpy as np
-import aubio
-
-# PyAudio may be installed as a system package
-try:
-    import pyaudio
-except ImportError:
-    sys.path.insert(0, "/usr/lib/python3/dist-packages")
-    import pyaudio
+import librosa
+import sounddevice as sd
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +71,7 @@ class PitchEvent:
 # ---------------------------------------------------------------------------
 
 DEFAULT_SAMPLE_RATE   = 44100   # Hz
-DEFAULT_BUFFER_SIZE   = 2048    # frames per read (~46 ms at 44100)
+DEFAULT_BUFFER_SIZE   = 1024    # frames per read (~46 ms at 44100)
 DEFAULT_HOP_SIZE      = 512     # aubio hop (must divide buffer_size)
 SILENCE_RMS_THRESHOLD = 0.01    # below this → silent frame
 CONFIDENCE_FLOOR      = 0.7     # below this → pitch reading unreliable
@@ -89,83 +83,56 @@ PITCH_METHOD          = "yin"   # "yin" | "yinfft" | "mcomb" | "fcomb" | "schmit
 # ---------------------------------------------------------------------------
 
 class PitchDetector:
-    """
-    Wraps aubio's pitch tracker.
-
-    Parameters
-    ----------
-    sample_rate   : audio sample rate in Hz
-    buffer_size   : frames per PyAudio read
-    hop_size      : aubio analysis hop size (≤ buffer_size)
-    method        : aubio pitch algorithm
-    silence_rms   : RMS threshold below which frame is "silent"
-    confidence_floor : min aubio confidence to trust a reading
-    """
-
     def __init__(
         self,
-        sample_rate:      int   = DEFAULT_SAMPLE_RATE,
-        buffer_size:      int   = DEFAULT_BUFFER_SIZE,
-        hop_size:         int   = DEFAULT_HOP_SIZE,
-        method:           str   = PITCH_METHOD,
-        silence_rms:      float = SILENCE_RMS_THRESHOLD,
-        confidence_floor: float = CONFIDENCE_FLOOR,
+        sample_rate=44100,
+        buffer_size=2048,
+        hop_size=512,
+        silence_rms=0.01,
+        confidence_floor=0.7,
     ):
-        self.sample_rate      = sample_rate
-        self.buffer_size      = buffer_size
-        self.hop_size         = hop_size
-        self.silence_rms      = silence_rms
-        self.confidence_floor = confidence_floor
 
-        # aubio pitch object
-        self._pitch_o = aubio.pitch(
-            method,
-            buffer_size,
-            hop_size,
-            sample_rate,
-        )
-        self._pitch_o.set_unit("Hz")
-        self._pitch_o.set_silence(-40)   # dBFS silence floor inside aubio
+        self.sample_rate = sample_rate
+        self.buffer_size = buffer_size
+        self.silence_rms = silence_rms
 
-    def process(self, raw_bytes: bytes) -> Optional[PitchEvent]:
-        """
-        Process one buffer of raw PCM bytes (int16 mono).
-
-        Returns a PitchEvent, or None if the buffer is malformed.
-        """
+    def process(self, raw_bytes):
         try:
-            # Convert int16 PCM → float32 in [-1, 1]
             samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
             samples /= 32768.0
-
-            # RMS energy
             rms = float(np.sqrt(np.mean(samples ** 2)))
             is_silent = rms < self.silence_rms
+            if is_silent:
+                return PitchEvent(0.0, 0, 0.0, True, rms, time.monotonic())
 
-            # Run aubio on the hop window (use first hop_size samples)
-            hop = samples[:self.hop_size]
-            frequency  = float(self._pitch_o(hop)[0])
-            confidence = float(self._pitch_o.get_confidence())
+            # librosa pitch estimation
+            f0 = librosa.yin(
+                samples,
+                fmin=80,
+                fmax=1000,
+                sr=self.sample_rate,
+            )
 
-            # Convert Hz → MIDI
-            if frequency > 20.0 and confidence >= self.confidence_floor and not is_silent:
-                midi_note = int(round(aubio.freqtomidi(frequency)))
-                midi_note = max(0, min(127, midi_note))
+            frequency = float(np.median(f0[f0 > 0])) if np.any(f0 > 0) else 0.0
+
+            if frequency > 0:
+                midi_note = int(round(librosa.hz_to_midi(frequency)))
+                confidence = 1.0
             else:
-                frequency = 0.0
                 midi_note = 0
+                confidence = 0.0
 
             return PitchEvent(
                 frequency=frequency,
                 midi_note=midi_note,
                 confidence=confidence,
-                is_silent=is_silent,
+                is_silent=False,
                 rms=rms,
                 timestamp=time.monotonic(),
             )
 
-        except Exception as exc:
-            print(f"[PitchDetector] process error: {exc}", file=sys.stderr)
+        except Exception as e:
+            print("Error:", e)
             return None
 
 
@@ -224,7 +191,7 @@ class AudioInputThread(threading.Thread):
         self.sample_rate      = sample_rate
         self.buffer_size      = buffer_size
 
-        self.event_queue: queue.Queue[PitchEvent] = queue.Queue(maxsize=64)
+        self.event_queue: queue.Queue[PitchEvent] = queue.Queue(maxsize=16)
 
         self._detector = PitchDetector(
             sample_rate=sample_rate,
@@ -243,53 +210,63 @@ class AudioInputThread(threading.Thread):
         self.frames_silent    = 0
         self.frames_voiced    = 0
 
-    # ------------------------------------------------------------------
     def run(self):
-        """Main loop — runs in the background thread."""
-        try:
-            self._pa = pyaudio.PyAudio()
-            self._open_stream()
-            print(f"[AudioInput] Listening on device {self.device_index or 'default'} "
-                  f"@ {self.sample_rate} Hz  buffer={self.buffer_size}")
+        print(f"[AudioInput] Listening (sounddevice) @ {self.sample_rate} Hz")
 
+        def callback(indata, frames, time_info, status):
+            if self._stop_event.is_set():
+                return
+
+            try:
+                samples = (indata[:, 0] * 32768).astype(np.int16)
+                raw = samples.tobytes()
+
+                # ONLY queue raw audio (no processing here)
+                try:
+                    self.event_queue.put_nowait(raw)
+                except queue.Full:
+                    try:
+                        self.event_queue.get_nowait()  # drop old
+                    except:
+                        pass
+                    self.event_queue.put_nowait(raw)
+
+            except Exception as e:
+                print("[AudioInput] callback error:", e)
+
+        with sd.InputStream(
+            samplerate=self.sample_rate,
+            channels=1,
+            blocksize=self.buffer_size,
+            callback=callback,
+        ):
             while not self._stop_event.is_set():
                 try:
-                    raw = self._stream.read(
-                        self.buffer_size,
-                        exception_on_overflow=False,
-                    )
-                except OSError as e:
-                    print(f"[AudioInput] Read error: {e}", file=sys.stderr)
-                    time.sleep(0.05)
-                    continue
+                    # 🔥 Get latest frame only (drop backlog)
+                    raw = None
+                    while not self.event_queue.empty():
+                        raw = self.event_queue.get()
 
-                event = self._detector.process(raw)
-                if event is None:
-                    continue
+                    if raw is None:
+                        time.sleep(0.01)
+                        continue
 
-                self.frames_processed += 1
-                if event.is_silent or event.midi_note == 0:
-                    self.frames_silent += 1
-                else:
-                    self.frames_voiced += 1
+                    # 🔥 DO PITCH DETECTION HERE
+                    event = self._detector.process(raw)
+                    if event is None:
+                        continue
 
-                # Deliver event
-                if self.on_pitch:
-                    try:
+                    self.frames_processed += 1
+                    if event.is_silent or event.midi_note == 0:
+                        self.frames_silent += 1
+                    else:
+                        self.frames_voiced += 1
+
+                    if self.on_pitch:
                         self.on_pitch(event)
-                    except Exception as exc:
-                        print(f"[AudioInput] on_pitch callback error: {exc}",
-                              file=sys.stderr)
-                else:
-                    try:
-                        self.event_queue.put_nowait(event)
-                    except queue.Full:
-                        pass  # drop oldest — we care about real-time
 
-        except Exception as exc:
-            print(f"[AudioInput] Fatal error: {exc}", file=sys.stderr)
-        finally:
-            self._close_stream()
+                except Exception as e:
+                    print("[AudioInput] run error:", e)
 
     # ------------------------------------------------------------------
     def stop(self):
@@ -307,30 +284,6 @@ class AudioInputThread(threading.Thread):
         """Convert MIDI note to semitone offset relative to Sa."""
         return (midi_note - self.sa_midi) % 12
 
-    # ------------------------------------------------------------------
-    def _open_stream(self):
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=self.sample_rate,
-            input=True,
-            input_device_index=self.device_index,
-            frames_per_buffer=self.buffer_size,
-        )
-
-    def _close_stream(self):
-        if self._stream:
-            try:
-                self._stream.stop_stream()
-                self._stream.close()
-            except Exception:
-                pass
-        if self._pa:
-            try:
-                self._pa.terminate()
-            except Exception:
-                pass
-
 
 # ---------------------------------------------------------------------------
 # Device listing utility
@@ -338,32 +291,32 @@ class AudioInputThread(threading.Thread):
 
 def list_audio_devices() -> list[dict]:
     """
-    Return a list of available input audio devices.
-    Useful for letting the user pick a mic.
+    Return a list of available input audio devices using sounddevice.
     """
-    pa = pyaudio.PyAudio()
     devices = []
-    for i in range(pa.get_device_count()):
-        info = pa.get_device_info_by_index(i)
-        if info["maxInputChannels"] > 0:
+    all_devices = sd.query_devices()
+
+    for i, dev in enumerate(all_devices):
+        if dev['max_input_channels'] > 0:
             devices.append({
-                "index":    i,
-                "name":     info["name"],
-                "channels": info["maxInputChannels"],
-                "rate":     int(info["defaultSampleRate"]),
+                "index": i,
+                "name": dev['name'],
+                "channels": dev['max_input_channels'],
+                "rate": int(dev['default_samplerate']),
             })
-    pa.terminate()
+
     return devices
 
 
 def print_audio_devices():
-    """Print all available input devices to stdout."""
     devices = list_audio_devices()
     if not devices:
         print("No input devices found.")
         return
+
     print(f"{'IDX':>4}  {'CHANNELS':>8}  {'RATE':>8}  NAME")
     print("-" * 60)
+
     for d in devices:
         print(f"{d['index']:>4}  {d['channels']:>8}  {d['rate']:>8}  {d['name']}")
 
